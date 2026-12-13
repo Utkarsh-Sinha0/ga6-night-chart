@@ -18,6 +18,7 @@ const __dirname = path.dirname(__filename);
 const REPO_DIR = path.resolve(__dirname, '..');
 
 const GA6_URL = 'https://exam.sanand.workers.dev/tds-2026-09-ga6';
+const BASE_URL = 'https://exam.sanand.workers.dev';
 const QUESTION_ID = 'q-night-chart-server';
 const PROFILE_DIR = path.join(REPO_DIR, '.ga6-profile');
 const DEBUG_DIR = path.join(REPO_DIR, '.ga6-debug');
@@ -342,11 +343,169 @@ async function runWatcher() {
   }
 }
 
+function writeGithubOutput(key, value) {
+  const outPath = process.env.GITHUB_OUTPUT;
+  if (!outPath) return;
+  fs.appendFileSync(outPath, `${key}=${String(value)}\n`, 'utf8');
+}
+
+async function fetchNightChartStatus(email, quizSign) {
+  const params = new URLSearchParams({
+    email,
+    quizSign,
+    questionId: QUESTION_ID,
+  });
+  const res = await fetch(`${BASE_URL}/night-chart-status?${params.toString()}`, {
+    cache: 'no-store',
+  });
+  if (!res.ok) {
+    throw new Error(`Status check failed: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+async function submitNightChartApi(email, quizSign, permalink) {
+  const res = await fetch(`${BASE_URL}/night-chart-submit`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, quizSign, url: permalink }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Submit failed: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+async function runCloudExtractAndSubmit() {
+  const email = (process.env.GA6_EMAIL || '').trim();
+  const quizSign = (process.env.GA6_QUIZ_SIGN || '').trim();
+  if (!email || !quizSign) {
+    throw new Error('GA6_EMAIL and GA6_QUIZ_SIGN environment variables are required for --cloud-run.');
+  }
+
+  assertGitAuthorSafe(REPO_DIR);
+  ensurePrivateDir(DEBUG_DIR);
+  const denylist = buildRuntimeDenylist({ email, quizSign });
+
+  const initialStatus = await fetchNightChartStatus(email, quizSign);
+  console.log(
+    `[Cloud] Initial status: active=${Boolean(initialStatus.active)}, score=${initialStatus.score ?? 0}`,
+  );
+
+  if (Number(initialStatus.score || 0) >= 1) {
+    writeGithubOutput('done', 'true');
+    console.log('[Cloud] Full score already recorded (score >= 1).');
+    return;
+  }
+  if (!initialStatus.active) {
+    writeGithubOutput('done', 'false');
+    console.log('[Cloud] No chart window is active right now.');
+    return;
+  }
+
+  const chartParams = new URLSearchParams({
+    email,
+    quizSign,
+    questionId: QUESTION_ID,
+  });
+  const chartUrl = `${BASE_URL}/questionData?${chartParams.toString()}`;
+  const browser = await chromium.launch({ headless: true });
+
+  try {
+    for (let attempt = 1; attempt <= 4; attempt += 1) {
+      const ts = new Date().toISOString();
+      const deep = attempt > 1;
+      console.log(
+        `[${ts}] Cloud attempt ${attempt}/4: navigating to ${redactUrl(chartUrl)} (deep=${deep})`,
+      );
+
+      const context = await browser.newContext({ viewport: { width: 1366, height: 900 } });
+      const chartPage = await context.newPage();
+
+      try {
+        const captureState = await installPageCaptureHooks(chartPage);
+        await chartPage.goto(chartUrl, { waitUntil: 'networkidle', timeout: 30_000 }).catch(() =>
+          chartPage.goto(chartUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }),
+        );
+
+        const { report, diagnostics } = await extractChartFromPage(chartPage, captureState, {
+          deep,
+        });
+
+        const leakCheck = scanTextForSecrets(JSON.stringify(report), denylist);
+        if (leakCheck.length > 0) {
+          throw new Error(
+            `Refusing report with privacy risk: ${leakCheck.map((f) => f.reason).join(', ')}`,
+          );
+        }
+
+        writeFileAtomic(
+          path.join(DEBUG_DIR, 'last-diagnostics.json'),
+          `${JSON.stringify({ ts, attempt, diagnostics, report }, null, 2)}\n`,
+        );
+        await chartPage
+          .screenshot({
+            path: path.join(DEBUG_DIR, 'last-chart.png'),
+            fullPage: true,
+          })
+          .catch(() => {});
+
+        console.log(
+          `[${ts}] Extracted ${diagnostics.extractedCount} values for assignment ${report.assignment}. Publishing commit...`,
+        );
+
+        const { sha, permalink } = await publishReportCommit(REPO_DIR, report, {
+          owner: GITHUB_OWNER,
+          repo: GITHUB_REPO,
+          runtimeDenylist: denylist,
+        });
+        console.log(`[${ts}] Published commit ${sha} -> ${permalink}`);
+
+        const result = await submitNightChartApi(email, quizSign, permalink);
+        const score = Number(result.score || 0);
+        console.log(
+          `[${ts}] Submitted: ${result.correct}/${result.total} exact values. Best mark: ${score}.`,
+        );
+
+        if (score >= 1) {
+          writeGithubOutput('done', 'true');
+          console.log(`[${ts}] Full mark achieved (${score})!`);
+          return;
+        }
+      } catch (err) {
+        console.error(`[${ts}] Cloud attempt ${attempt} error: ${err.message}`);
+      } finally {
+        await context.close().catch(() => {});
+      }
+
+      if (attempt < 4) {
+        const statusNow = await fetchNightChartStatus(email, quizSign).catch(() => null);
+        if (statusNow && Number(statusNow.score || 0) >= 1) {
+          writeGithubOutput('done', 'true');
+          return;
+        }
+        if (statusNow && !statusNow.active) {
+          console.log('[Cloud] Window closed before retry.');
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 8000));
+      }
+    }
+
+    writeGithubOutput('done', 'false');
+  } finally {
+    await browser.close().catch(() => {});
+  }
+}
+
 const args = new Set(process.argv.slice(2));
 if (args.has('--setup')) {
   await runSetup();
 } else if (args.has('--dry-run')) {
   await runDryRun();
+} else if (args.has('--cloud-run')) {
+  await runCloudExtractAndSubmit();
 } else {
   await runWatcher();
 }

@@ -177,11 +177,26 @@ export async function publishReportCommit(repoDir, rawReport, options = {}) {
   const validated = validateReport(rawReport);
   const sha = stageAndCommitReport(repoDir, validated, options);
 
+  try {
+    execFileSync('git', ['pull', '--rebase', 'origin', branch], {
+      cwd: repoDir,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch {
+    // Remote branch may not exist yet on first push
+  }
+
+  const headSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+    cwd: repoDir,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+
   execFileSync('git', ['push', 'origin', `HEAD:${branch}`], {
     cwd: repoDir,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
-  const permalink = await verifyRemotePermalink(owner, repo, sha, validated);
-  return { sha, permalink };
+  const permalink = await verifyRemotePermalink(owner, repo, headSha, validated);
+  return { sha: headSha, permalink };
 }

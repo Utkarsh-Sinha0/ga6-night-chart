@@ -9,6 +9,7 @@
   "scripts": {
     "setup": "node src/agent.mjs --setup",
     "dry-run": "node src/agent.mjs --dry-run",
+    "cloud-run": "node src/agent.mjs --cloud-run",
     "start": "node src/agent.mjs",
     "test": "node --test test/smoke.test.mjs"
   }
