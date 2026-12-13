@@ -20,6 +20,11 @@ import {
   scanTextForSecrets,
 } from '../src/privacy.mjs';
 import { buildExtractTxt, stageAndCommitReport } from '../src/git.mjs';
+import {
+  buildSanitizedOpenCodeEnv,
+  extractReportJsonFromText,
+  parseOpenCodeJsonl,
+} from '../src/opencode.mjs';
 
 const REPO_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -155,5 +160,31 @@ test('8. stageAndCommitReport commits clean blobs and blocks leaks or unsafe git
 test('9. repository files and generated extract.txt pass privacy self-scan', () => {
   const extractContent = buildExtractTxt(REPO_DIR);
   assert.equal(scanTextForSecrets(extractContent).length, 0);
-  assertPublishedFilesSafe(REPO_DIR, ['README.md', 'extract.txt', 'src/parsers.mjs', 'src/extract.mjs', 'src/privacy.mjs', 'src/git.mjs', 'src/agent.mjs']);
+  assertPublishedFilesSafe(REPO_DIR, ['README.md', 'extract.txt', 'src/parsers.mjs', 'src/extract.mjs', 'src/opencode.mjs', 'src/privacy.mjs', 'src/git.mjs', 'src/agent.mjs']);
+});
+
+test('10. opencode env sanitization, JSONL parsing, report extraction, and oc_sk_ blocking', () => {
+  process.env.GA6_EMAIL = 'private@example.edu';
+  process.env.GA6_QUIZ_SIGN = 'v2.99999999.secret';
+  const fakeOcKey = 'oc_sk_' + 'TestKey0'.repeat(3);
+  const env = buildSanitizedOpenCodeEnv(fakeOcKey);
+  assert.equal(env.OPENCODE_API_KEY, fakeOcKey);
+  assert.equal(env.GA6_EMAIL, undefined);
+  assert.equal(env.GA6_QUIZ_SIGN, undefined);
+  delete process.env.GA6_EMAIL;
+  delete process.env.GA6_QUIZ_SIGN;
+
+  assert.ok(scanTextForSecrets(`key=${fakeOcKey}`).some((f) => f.reason === 'OpenCode API key'));
+
+  const jsonl = [
+    JSON.stringify({ type: 'step_start' }),
+    JSON.stringify({
+      type: 'text',
+      part: { type: 'text', text: '```json\n{"assignment":"GA6-LIVE-1","values":{"D01":12345,"D02":67890}}\n```' },
+    }),
+  ].join('\n');
+  const parsed = parseOpenCodeJsonl(jsonl);
+  assert.equal(parsed.eventCount, 2);
+  const report = extractReportJsonFromText(parsed.text);
+  assert.deepEqual(report, { assignment: 'GA6-LIVE-1', values: { D01: 12345, D02: 67890 } });
 });

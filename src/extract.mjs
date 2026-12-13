@@ -5,6 +5,7 @@ import {
   parseWholeDollar,
   validateReport,
 } from './parsers.mjs';
+import { scanTextForSecrets } from './privacy.mjs';
 
 const X_LABEL_PATTERN =
   /^(?:D\d{1,3}|W\d{1,2}|M\d{1,2}|Q[1-4](?:-\d{2,4})?|\d{4}-\d{2}-\d{2}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*[- ]\d{1,2})$/i;
@@ -513,4 +514,54 @@ export async function extractChartFromPage(page, captureState, options = {}) {
       responseCount: (captureState?.responses || []).length,
     },
   };
+}
+
+function scrubPrivateStrings(text, runtimeDenylist = []) {
+  let out = String(text || '');
+  for (const secret of runtimeDenylist) {
+    if (typeof secret !== 'string' || secret.length < 4) continue;
+    out = out.split(secret).join('[REDACTED]');
+    try {
+      const enc = encodeURIComponent(secret);
+      if (enc && enc.length >= 4) out = out.split(enc).join('[REDACTED]');
+    } catch {
+      // ignore
+    }
+  }
+  out = out.replace(/([?&](?:email|quizSign|token|auth|secret|cookie)=)[^&\s"'`<>]+/gi, '$1[REDACTED]');
+  out = out.replace(/\bv\d+\.\d{8,}\.[A-Za-z0-9+/=_-]{20,}/g, '[REDACTED_TOKEN]');
+  out = out.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[REDACTED_EMAIL]');
+  return out;
+}
+
+/**
+ * Captures a privacy-scrubbed HTML + JSON artifact bundle for OpenCode AI recovery.
+ */
+export async function collectSanitizedPageSnapshot(page, captureState, runtimeDenylist = []) {
+  const domSnap = await inspectStructuredDomAndGlobals(page).catch(() => ({}));
+  const rawHtml = await page.content().catch(() => '');
+  const html = scrubPrivateStrings(rawHtml, runtimeDenylist).slice(0, 400_000);
+
+  const summary = {
+    title: scrubPrivateStrings(domSnap.title || '', runtimeDenylist),
+    pageText: scrubPrivateStrings(domSnap.pageText || '', runtimeDenylist).slice(0, 40_000),
+    axisLabels: domSnap.axisLabels || [],
+    tablePairs: domSnap.tablePairs || [],
+    svgTexts: domSnap.svgTexts || [],
+    candidates: domSnap.candidates || [],
+    canvasTexts: (domSnap.canvasTexts || []).slice(-3000),
+    mutations: (domSnap.mutations || []).slice(-1500),
+    responses: (captureState?.responses || []).map((r) => ({
+      status: r.status,
+      contentType: r.contentType,
+      json: r.json,
+      text: scrubPrivateStrings(r.text || '', runtimeDenylist).slice(0, 80_000),
+    })),
+  };
+
+  let summaryJson = scrubPrivateStrings(JSON.stringify(summary, null, 2), runtimeDenylist);
+  if (scanTextForSecrets(summaryJson, runtimeDenylist).length > 0) {
+    summaryJson = JSON.stringify({ note: 'Summary redacted due to privacy check', axisLabels: domSnap.axisLabels || [] });
+  }
+  return { html, summaryJson };
 }

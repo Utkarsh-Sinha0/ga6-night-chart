@@ -3,8 +3,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { chromium } from 'playwright';
-import { extractChartFromPage, installPageCaptureHooks } from './extract.mjs';
+import {
+  collectSanitizedPageSnapshot,
+  extractChartFromPage,
+  installPageCaptureHooks,
+} from './extract.mjs';
 import { publishReportCommit, writeFileAtomic } from './git.mjs';
+import { solveChartWithOpenCode } from './opencode.mjs';
 import { parseBestScore } from './parsers.mjs';
 import {
   assertGitAuthorSafe,
@@ -247,6 +252,68 @@ async function submitAndGradeOnGa6(page, permalink) {
   return { feedbackText, statusText: stateAfter.statusText, score };
 }
 
+async function extractReportPrimaryOpenCode(
+  chartPage,
+  captureState,
+  { deep = false, priorFeedback = '', denylist = [] } = {},
+) {
+  let preParseReport = null;
+  let diagnostics = {};
+
+  try {
+    const det = await extractChartFromPage(chartPage, captureState, { deep });
+    preParseReport = det.report;
+    diagnostics = det.diagnostics;
+  } catch (err) {
+    diagnostics = { deterministicError: err.message };
+  }
+
+  const aiWorkDir = path.join(DEBUG_DIR, 'ai-work');
+  ensurePrivateDir(aiWorkDir);
+  const { html, summaryJson } = await collectSanitizedPageSnapshot(
+    chartPage,
+    captureState,
+    denylist,
+  );
+  writeFileAtomic(path.join(aiWorkDir, 'chart_page.html'), html);
+  writeFileAtomic(path.join(aiWorkDir, 'capture_summary.json'), summaryJson);
+  await chartPage
+    .screenshot({ path: path.join(aiWorkDir, 'chart.png'), fullPage: true })
+    .catch(() => {});
+
+  const aiResult = await solveChartWithOpenCode({
+    workdir: aiWorkDir,
+    priorFeedback,
+    partialReport: preParseReport,
+    runtimeDenylist: denylist,
+  });
+
+  if (aiResult?.report) {
+    return {
+      report: aiResult.report,
+      diagnostics: {
+        ...diagnostics,
+        extractedCount: Object.keys(aiResult.report.values).length,
+        primarySolver: aiResult.model,
+      },
+    };
+  }
+
+  if (preParseReport) {
+    return {
+      report: preParseReport,
+      diagnostics: {
+        ...diagnostics,
+        primarySolver: 'deterministic-fallback',
+      },
+    };
+  }
+
+  throw new Error(
+    `Both OpenCode primary extraction and deterministic pre-parse failed (${diagnostics.deterministicError || 'no data'})`,
+  );
+}
+
 async function runWatcher() {
   assertGitAuthorSafe(REPO_DIR);
   ensurePrivateDir(DEBUG_DIR);
@@ -254,6 +321,7 @@ async function runWatcher() {
   const headless = process.env.GA6_HEADLESS !== '0';
   const session = await openBrowserSession({ headless });
   let deepNext = false;
+  let priorFeedback = '';
 
   try {
     await session.page.goto(GA6_URL, { waitUntil: 'domcontentloaded' });
@@ -290,9 +358,15 @@ async function runWatcher() {
             chartPage.goto(chartUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }),
           );
 
-          const { report, diagnostics } = await extractChartFromPage(chartPage, captureState, {
-            deep: deepNext,
-          });
+          const { report, diagnostics } = await extractReportPrimaryOpenCode(
+            chartPage,
+            captureState,
+            {
+              deep: deepNext,
+              priorFeedback,
+              denylist,
+            },
+          );
 
           const leakCheck = scanTextForSecrets(JSON.stringify(report), denylist);
           if (leakCheck.length > 0) {
@@ -309,7 +383,7 @@ async function runWatcher() {
           }).catch(() => {});
 
           console.log(
-            `[${ts}] Extracted ${diagnostics.extractedCount} values for assignment ${report.assignment}. Publishing commit...`,
+            `[${ts}] Extracted ${diagnostics.extractedCount} values via ${diagnostics.primarySolver} for assignment ${report.assignment}. Publishing commit...`,
           );
 
           const { sha, permalink } = await publishReportCommit(REPO_DIR, report, {
@@ -327,9 +401,11 @@ async function runWatcher() {
             console.log(`[${ts}] Full mark achieved (${submission.score})! Exiting 0.`);
             return;
           }
+          priorFeedback = submission.feedbackText || `Score was ${submission.score} (< 1)`;
           deepNext = true;
         } catch (err) {
           console.error(`[${ts}] Attempt error: ${err.message}`);
+          priorFeedback = err.message;
           deepNext = true;
         } finally {
           await chartPage.close().catch(() => {});
@@ -411,6 +487,7 @@ async function runCloudExtractAndSubmit() {
   });
   const chartUrl = `${BASE_URL}/questionData?${chartParams.toString()}`;
   const browser = await chromium.launch({ headless: true });
+  let priorFeedback = '';
 
   try {
     for (let attempt = 1; attempt <= 4; attempt += 1) {
@@ -429,9 +506,15 @@ async function runCloudExtractAndSubmit() {
           chartPage.goto(chartUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }),
         );
 
-        const { report, diagnostics } = await extractChartFromPage(chartPage, captureState, {
-          deep,
-        });
+        const { report, diagnostics } = await extractReportPrimaryOpenCode(
+          chartPage,
+          captureState,
+          {
+            deep,
+            priorFeedback,
+            denylist,
+          },
+        );
 
         const leakCheck = scanTextForSecrets(JSON.stringify(report), denylist);
         if (leakCheck.length > 0) {
@@ -452,7 +535,7 @@ async function runCloudExtractAndSubmit() {
           .catch(() => {});
 
         console.log(
-          `[${ts}] Extracted ${diagnostics.extractedCount} values for assignment ${report.assignment}. Publishing commit...`,
+          `[${ts}] Extracted ${diagnostics.extractedCount} values via ${diagnostics.primarySolver} for assignment ${report.assignment}. Publishing commit...`,
         );
 
         const { sha, permalink } = await publishReportCommit(REPO_DIR, report, {
@@ -473,8 +556,10 @@ async function runCloudExtractAndSubmit() {
           console.log(`[${ts}] Full mark achieved (${score})!`);
           return;
         }
+        priorFeedback = `${result.correct}/${result.total} exact values; Best mark: ${score}`;
       } catch (err) {
         console.error(`[${ts}] Cloud attempt ${attempt} error: ${err.message}`);
+        priorFeedback = err.message;
       } finally {
         await context.close().catch(() => {});
       }

@@ -42,6 +42,10 @@ const DEFAULT_PATTERNS = [
     reason: 'GitHub personal access token',
     regex: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}/g,
   },
+  {
+    reason: 'OpenCode API key',
+    regex: /\boc_sk_[A-Za-z0-9_-]{16,}/g,
+  },
 ];
 
 /**

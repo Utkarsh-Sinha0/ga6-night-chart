@@ -28,14 +28,18 @@ export function writeFileAtomic(filePath, content) {
 export function buildExtractTxt(repoDir) {
   const parsersSrc = fs.readFileSync(path.join(repoDir, 'src', 'parsers.mjs'), 'utf8').trim();
   const extractSrc = fs.readFileSync(path.join(repoDir, 'src', 'extract.mjs'), 'utf8').trim();
+  const opencodePath = path.join(repoDir, 'src', 'opencode.mjs');
+  const opencodeSrc = fs.existsSync(opencodePath)
+    ? fs.readFileSync(opencodePath, 'utf8').trim()
+    : '';
 
-  return [
+  const lines = [
     '# GA6 Q2 ("The chart without a CSV") Reproducible Extraction Guide',
     '',
     '## Overview',
-    'This repository automates IITM BS TDS GA6 Question 2 (`q-night-chart-server`) using Playwright and Node.js:',
+    'This repository automates IITM BS TDS GA6 Question 2 (`q-night-chart-server`) using Playwright, Node.js, and OpenCode Go (`opencode-go/deepseek-v4.1-flash` at `--variant max`):',
     '1. Attach pre-navigation hooks (`installPageCaptureHooks`) before navigating to the chart URL so bundled ES-module chart libraries (Chart.js, ECharts, Plotly, Highcharts, D3, SVG, raw `<canvas>`) are captured via `CanvasRenderingContext2D.prototype.fillText`/`strokeText`, `JSON.parse`, `MutationObserver`, and network JSON responses.',
-    '2. Extract structured chart payloads first; fall back to multi-band mouse hover sweeps across `<canvas>` / `<svg>` elements while matching x-axis date codes against exact whole-dollar currency values.',
+    '2. Run structured extraction + multi-band hover sweeps (`extractChartFromPage`) and collect a privacy-scrubbed artifact bundle (`chart_page.html`, `capture_summary.json`, `chart.png`), then invoke OpenCode (`opencode-go/deepseek-v4.1-flash` at `max` effort) as the primary extraction/reconciliation solver.',
     '3. Validate `{ "assignment": "<ID>", "values": { "<DATE>": <WHOLE_DOLLAR_INT> } }`, run raw + URL-decoded privacy scans on both working files and staged git blobs (`git show :<file>`), commit `report.json`, `README.md`, and `extract.txt` together, push to `main`, verify HTTP 200 on the 40-character commit permalink, and submit on GA6.',
     '',
     '## Exact Extraction Code (`src/parsers.mjs`)',
@@ -47,8 +51,14 @@ export function buildExtractTxt(repoDir) {
     '```js',
     extractSrc,
     '```',
-    '',
-  ].join('\n');
+  ];
+
+  if (opencodeSrc) {
+    lines.push('', '## Exact OpenCode Primary Solver (`src/opencode.mjs`)', '```js', opencodeSrc, '```');
+  }
+
+  lines.push('');
+  return lines.join('\n');
 }
 
 /**
