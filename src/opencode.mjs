@@ -188,13 +188,8 @@ export async function solveChartWithOpenCode({
 
   const bin = (process.env.OPENCODE_BIN || 'opencode').trim() || 'opencode';
   const variant = (process.env.OPENCODE_VARIANT || 'max').trim() || 'max';
-  const models = [
-    process.env.OPENCODE_MODEL || 'opencode-go/deepseek-v4.1-flash',
-    process.env.OPENCODE_FALLBACK_MODEL || 'opencode-go/deepseek-v4-pro',
-    process.env.OPENCODE_US_FALLBACK_MODEL || 'opencode-go/gpt-6-luna',
-  ]
-    .map((m) => m.trim())
-    .filter((m, i, arr) => m && arr.indexOf(m) === i);
+  const model = (process.env.OPENCODE_MODEL || 'opencode-go/deepseek-v4.1-flash').trim();
+  const models = [model].filter(Boolean);
 
   fs.mkdirSync(workdir, { recursive: true });
   const env = buildSanitizedOpenCodeEnv(apiKey);
