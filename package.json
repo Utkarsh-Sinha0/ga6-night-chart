@@ -1,0 +1,15 @@
+{
+  "name": "ga6-night-chart",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "playwright": "^1.52.0"
+  },
+  "scripts": {
+    "setup": "node src/agent.mjs --setup",
+    "dry-run": "node src/agent.mjs --dry-run",
+    "start": "node src/agent.mjs",
+    "test": "node --test test/smoke.test.mjs"
+  }
+}

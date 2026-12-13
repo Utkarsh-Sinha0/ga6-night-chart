@@ -1,0 +1,11 @@
+node_modules/
+.env
+.env.*
+.ga6-profile/
+.ga6-debug/
+storage_state*.json
+cookies*.json
+*.secret
+*.log
+.DS_Store
+*.tmp
